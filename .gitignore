@@ -76,3 +76,7 @@ xcuserdata/
 cmake-build-*/
 .DS_Store
 build/
+
+# Project 3: the level map and the bundled SFML libraries must be in the repo
+!assets/*.map
+!extern/sfml-3.1.0-linux-x86_64-ubuntu20.04/lib/*.so*

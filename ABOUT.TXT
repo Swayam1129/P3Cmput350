@@ -1,0 +1,224 @@
+CMPUT 350 Project 3 - Astro Run (scenes, sprite batching, parallax, shaders)
+
+Team / author
+
+Swayam Sagar (1808475)
+
+
+How to build and run
+
+cmake --preset debug
+cmake --build build
+cd build/platformer
+./platformer                    (assets default to ../assets/)
+./platformer -path <folder>     (assets somewhere else)
+./platformer -start <column>    (start the level at a map column - handy for testing/demos,
+                                 e.g. -start 226 starts at the tower)
+
+The assets folder (maps, images, shaders) is copied into build/ during the configure step, so
+after changing an asset run "cmake --preset debug" again.
+Lab machines use the bundled SFML in extern/ (lib/*.so files must be in the repo; they are
+added with git add -f because .gitignore blocks *.so).
+
+The EntityManager tests are in engine/EngineTest.cpp (./build/engine/ECSTest).
+Compiles with no warnings with -Wall -Wextra -Wpedantic.
+
+
+The game
+
+You are an astronaut running through a mushroom world. Find the 3 keys hidden in the level,
+then get to the yellow flag at the end before the 8 minute timer runs out. The exit is locked
+until you have all 3 keys. You have 3 lives (up to 5 with heart pickups).
+ - Stomp slimes by landing on them. Touching a slime or a bee from the side costs a life.
+ - Spikes, lava and falling into water cost a life and send you back to the last checkpoint.
+ - Walking past a checkpoint flag turns it blue and moves your respawn point there.
+ - Collect gems (165 in the level); the count is shown at the top and on the end screen.
+The level is 640 tiles long with 7 checkpoints and 11 sections: start, platforms over water
+with bees, a spike pit, stairs with slimes, lava gaps that need a jump + dash, a tower climb
+(key 1 at the top), a bee gauntlet over spikes, box towers and a wall-jump shaft (key 2), a
+lake of small ledges with bees (key 3 high above it), lava steps, and the final run to the
+flag. Playing through it takes more than 5 minutes.
+
+Controls
+  Arrows      move (Down = fall faster)
+  Z           jump; hold for a full jump; press Z on a wall to wall jump
+  C           dash (once per second)
+  ESC         pause (in the pause menu: ESC/P resume, Q quit to the menu)
+  ENTER       start the game / leave the end screen
+  F1          show collision boxes (debug)
+
+
+Scenes (engine/Scene.h, engine/ECSEngine.h)
+
+The engine from Project 2 became a Scene. A scene owns its own EntityManager, SystemManager and
+WindowManager (its own camera on the shared window). Scenes are created only by the engine
+(EngineView::MakeScene) because ECSScene's constructor is private.
+
+The engine keeps a stack of scenes (std::vector<std::shared_ptr<SceneView>>):
+  - Each frame it reads input, clears the window, runs the TOP scene and calls display().
+  - Only the top scene runs. Scenes below it are paused.
+  - If the top scene is "see-through" (SetSeeThrough(true)), the scene right below it is drawn
+    first with DrawOnly() (its systems' Draw(), no game logic), so it looks frozen behind the
+    top scene. The pause menu uses this.
+  - Run() returns when the stack is empty or the window is closed.
+
+API for systems to change scenes (EngineView):
+  MakeScene(name)  create an empty scene (not on the stack yet)
+  AddScene(scene)  push a scene
+  PopScene()       pop the top scene (can be called more than once in a frame)
+  Quit()           remove all scenes
+  A system returning kExit also pops its own scene.
+Pushes and pops are only applied at the end of the frame (pops first, then pushes), so a
+system can call them in the middle of a frame without destroying the scene that is running.
+The scene being run is also held by a local shared_ptr during the frame for the same reason.
+
+Scenes in the game:
+  menu   - parallax background scrolls by itself, title, controls. ENTER pushes a new game
+           scene (made "dynamically" when gameplay starts). ESC ends the menu = quit.
+  game   - the level. ESC pushes the pause scene. Winning, losing or running out of time pops
+           the game scene and pushes the end scene in the same frame.
+  pause  - see-through, dims the frozen game. ESC/P pops itself; Q pops itself and the game.
+  end    - win / game over / time up, gems and time left. ENTER pops it, back to the menu.
+
+Input: key changes are written into the InputComponents of EVERY scene on the stack, not only
+the top one. Otherwise a paused scene would miss key releases, and when it comes back it would
+think a key is still held (or see an old press as new). A key pressed and released between two
+frames has its release delayed one frame so the press is never lost.
+
+
+Systems (engine/SystemManager.h)
+
+  tSystemReturn Run(EngineView* engine, SceneView* scene)
+  void Draw(EngineView* engine, SceneView* scene)   (default does nothing)
+
+engine = resources shared by every scene (sprites, sounds, shaders, the scene stack)
+scene  = resources of the scene being run (entities, systems, camera)
+Systems must not keep these pointers; they are only valid during the call.
+SystemManager owns its systems with unique_ptr and runs them in the order they were added, so
+each scene gets exactly the systems it needs (the pause scene has 2, the game scene 11).
+Systems are destroyed with their scene; nothing is leaked.
+
+Game scene system order:
+  CollisionLateSystem, InputSystem, EnemySystem, GravitySystem, MovementSystem,
+  CollisionSystem, GameRulesSystem, ParticleSystem, ScoreSystem, CameraSystem, SpriteSystem
+The engine systems are in engine/, the game's own systems are in platformer/GameSystems.h.
+
+
+Resource managers and how long things stay valid
+
+Engine-wide (one each, live as long as the engine; shared by all scenes):
+  SpriteManager
+    RegisterTexture(path, rect) copies that part of the image into ONE 2048x2048 sprite sheet
+    (shelf packing: left to right in rows, a new row starts below the tallest sprite in the
+    row, 2 px of padding between sprites). Each image file is only read once, and registering
+    the same file+rect twice returns the same SpriteID.
+    RegisterTexture(path, rect, color) also makes pixels of that color transparent (the
+    background sheet uses solid black for "nothing").
+    - SpriteID: valid for the life of the SpriteManager.
+    - GetTexture(): reference to the sheet texture, valid for the life of the manager. New
+      sprites are uploaded to the GPU the next time it is called (not once per sprite).
+    - GetSheetRect(id): const reference into a vector, valid until the next RegisterTexture.
+    - GetSprite(id): reference into a vector, invalidated by the next RegisterTexture. Keep
+      the SpriteID, not the reference.
+  ShaderManager
+    RegisterShader(path, name) loads a fragment shader; GetShader(name) returns sf::Shader*
+    (nullptr if missing, which just draws without a shader). Shaders are stored in an
+    unordered_map, so the pointer never moves and stays valid for the engine's lifetime; it is
+    safe to keep it in a SpriteComponent. The manager owns it: never delete it.
+  SoundManager (same as Project 2): references valid until the name is registered again.
+
+Per scene (live as long as the scene):
+  EntityManager, SystemManager, WindowManager - references from SceneView getters are valid
+  for the life of the scene. Component references from GetComponent are only valid until the
+  next AddComponent of that type (the storage vector can grow), so systems that create
+  entities (particles) do it at the end of their Run(), after they are done with references.
+  WindowManager: every scene has its own camera; the sf::RenderWindow is shared through a
+  shared_ptr owned by the engine.
+
+Destruction order: the engine clears the scene stack first (scenes may refer to sprites,
+sounds and shaders), then its managers are destroyed.
+
+
+Sprite system (engine/SpriteSystem.h, engine/SpriteComponent.h)
+
+SpriteComponent now has: layer, shader (sf::Shader*), color (tint/alpha), flipX, and an
+animation (up to 8 frames, frame delay, loop). SetAnimation() switches animation only if it is
+different, so game code can call it every frame.
+
+Each frame SpriteSystem:
+ 1. Animate: advances every animated sprite (only in Run, so a paused scene does not animate).
+ 2. Builds one vertex list per (layer, shader) pair: each sprite is 2 triangles (6 vertices)
+    with texture coordinates in the shared sprite sheet. Off-screen sprites are skipped.
+ 3. Draws each list with ONE window->draw call, layers in order (std::map keeps them
+    sorted). With every sprite in one texture, the whole level (thousands of tiles) is drawn
+    in about 10 draw calls.
+Shaders get "texture" and "time" uniforms.
+
+Parallax: SpriteSystem gets a parallax factor per layer. A world-space sprite on a layer with
+factor P is drawn as if the camera were at P * camera position:
+    window = (world - P * camera) / scale + window center
+P = 0.2, 0.4, 0.65 for the far, middle and near hills (layers 0-2); everything else is 1.
+Screen-space sprites (HUD, menus) ignore the camera.
+
+Layers: 0-2 hills, 3 decorations/flags, 4 tiles, 5 pickups, 6 enemies, 7 player, 8 water
+(in front of the player so you sink into it), 9 particles, 10 HUD.
+
+
+Shaders (assets/shaders)
+
+  pulse.frag  gems, hearts, goal flag, menu text: brightness pulses and a shine sweeps across
+              them, so collectables stand out from the background.
+  water.frag  water and lava: moving ripples and bright spots, using screen position so the
+              pattern flows across the whole pool instead of repeating per tile.
+  flash.frag  the player after getting hurt: blinks white/see-through while invulnerable.
+
+
+Particles (engine/ParticleSystem.h, ParticleComponent.h)
+
+A particle is a normal entity: Location + Movement + Sprite (+ Gravity) + ParticleComponent.
+MovementSystem and GravitySystem move it like anything else; ParticleSystem counts its life
+down, fades and shrinks it at the end and removes it. Used for gem sparkles, stomping slimes,
+getting hurt, splashing into water, landing dust and checkpoints.
+
+
+Animation
+
+Player: idle / 2-frame walk / jump / hurt, mirrored with flipX to face the way it moves.
+Slimes (2 frames), bees (2 frames), torches (2 frames), checkpoint flags and the goal flag
+wave. The menu has a running astronaut.
+
+
+Changes to Project 2 code
+
+ - All systems use Run(engine, scene); entities/camera come from the scene.
+ - CollisionSystem: the star code (collecting, star-star bouncing) was removed; collisions
+   between the player and enemies/pickups are game rules now (GameRulesSystem). Moving
+   entities without input (slimes) still bounce off walls, which makes them turn around.
+   RespawnComponent counts deaths so the game can take away lives.
+ - SpawnSystem/SpawnComponent (stars) were removed.
+ - CameraComponent has minX/maxX so the camera stops at the level edges.
+ - LoadMap passes letters that are not tiles to a callback that creates game objects.
+
+
+Files
+
+ engine/        engine code (library ECS)
+ platformer/    the game: main.cpp (assets + scene builders), Game.h, GameComponents.h,
+                GameSystems.h
+ assets/        images, sounds, level1.map, ui-text.png, shaders/
+ tools/         make_level.py builds assets/level1.map, make_text.py builds ui-text.png
+                (the assets have no font, so menu text is pre-drawn into an image with the
+                DejaVu Sans Bold font)
+
+
+Who did what
+
+ Swayam Sagar: Project 2 engine and platformer (entity manager, physics, collisions, camera,
+ managers); Project 3 design decisions, testing, level testing, presentation.
+
+
+Other sources
+
+SFML 3 documentation (sf::Shader, sf::Vertex, sf::Image) and the CMPUT 350 lecture slides on
+sprite batching, parallax, scenes and shaders. Art and sounds are the Kenney assets given with
+the assignment. Menu text uses the DejaVu Sans Bold font (free license).
